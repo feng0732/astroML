@@ -3,6 +3,14 @@
 
 - Minimum required scipy version is now 0.19. [#266]
 
+- Fix numerical instability of ``stats.fit_bivariate_normal`` and
+  ``plotting.tools.draw_ellipse`` for strongly elongated point clouds.
+  The non-robust fit now uses an SVD of the centered data instead of the
+  Pearson correlation, so the minor axis no longer collapses to zero and
+  the result is invariant under coordinate rotations; the robust fit keeps
+  its rank-based statistics but extracts the axes with a cancellation-free
+  2x2 eigendecomposition. Collinear samples still yield a degenerate axis.
+
 
 1.0.2 (2022-01-25)
 ==================

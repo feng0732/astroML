@@ -124,6 +124,152 @@ def test_fit_bivariate_normal(alpha):
     assert_allclose(sigma2_fit, sigma2, rtol=rtol)
 
 
+def _elongated_cloud(sigma1, sigma2, alpha, theta=0.0):
+    """Deterministic 4-point cloud with exactly zero mean and known
+    population standard deviations sigma1, sigma2 along axes at angle
+    alpha + theta in the lab frame."""
+    c, s = np.cos(alpha), np.sin(alpha)
+    # the four points +/-p1, +/-p2 have std |p| / sqrt(2)
+    p1 = np.array([np.sqrt(2) * sigma1 * c, np.sqrt(2) * sigma1 * s])
+    p2 = np.array([-np.sqrt(2) * sigma2 * s, np.sqrt(2) * sigma2 * c])
+    X = np.array([p1, -p1, p2, -p2])
+    if theta:
+        R = np.array([[np.cos(theta), -np.sin(theta)],
+                      [np.sin(theta), np.cos(theta)]])
+        X = X @ R.T
+    return X[:, 0], X[:, 1]
+
+
+# A ten-billion-fold eigenvalue contrast (1e9 in axis scales) must not
+# collapse the minor axis, and the result must be independent of the
+# orientation of the coordinate axes.
+@pytest.mark.parametrize("alpha", np.linspace(-np.pi / 2, np.pi / 2, 7))
+@pytest.mark.parametrize("theta", [0.0, 0.41, -0.93])
+def test_fit_bivariate_normal_elongated(alpha, theta):
+    sigma1, sigma2 = 1.0, 1e-9
+    x, y = _elongated_cloud(sigma1, sigma2, alpha, theta)
+
+    mu_fit, sigma1_fit, sigma2_fit, alpha_fit = fit_bivariate_normal(x, y)
+
+    # relative error of both axes well below one part in ten million
+    assert_allclose(mu_fit, [0.0, 0.0], atol=1e-15)
+    assert_allclose(sigma1_fit, sigma1, rtol=1e-7)
+    assert_allclose(sigma2_fit, sigma2, rtol=1e-7)
+
+    expected_angle = (alpha + theta) % np.pi
+    if expected_angle > np.pi / 2:
+        expected_angle -= np.pi
+    assert_allclose(np.sin(2 * alpha_fit),
+                    np.sin(2 * expected_angle), atol=1e-12)
+
+
+@pytest.mark.parametrize("alpha", np.linspace(-np.pi / 2, np.pi / 2, 5))
+@pytest.mark.parametrize("theta", [0.0, 0.6])
+def test_fit_bivariate_normal_rotation_invariant(alpha, theta):
+    # ordinary estimates describe the same geometry in any coordinate frame
+    rng = np.random.default_rng(0)
+    N = 5000
+    ratio = 1e6
+    t = rng.normal(size=N)
+    u = rng.normal(size=N) / ratio
+    x = np.cos(alpha) * t - np.sin(alpha) * u
+    y = np.sin(alpha) * t + np.cos(alpha) * u
+
+    R = np.array([[np.cos(theta), -np.sin(theta)],
+                  [np.sin(theta), np.cos(theta)]])
+    xr, yr = R @ np.vstack([x, y])
+
+    fit0 = fit_bivariate_normal(x, y)
+    fit1 = fit_bivariate_normal(xr, yr)
+
+    assert_allclose(fit0[1], fit1[1], rtol=1e-12)
+    assert_allclose(fit0[2], fit1[2], rtol=1e-12)
+    assert_allclose(np.sin(2 * fit0[3]), np.sin(2 * (fit1[3] - theta)),
+                    atol=1e-12)
+
+
+def test_fit_bivariate_normal_collinear():
+    # genuinely collinear samples are allowed to degenerate: the second
+    # axis must be exactly zero and carry no NaN from sqrt(negative)
+    x, y = _elongated_cloud(1.0, 0.0, 0.7, theta=0.23)
+    mu_fit, sigma1_fit, sigma2_fit, alpha_fit = fit_bivariate_normal(x, y)
+
+    assert_allclose(mu_fit, [0.0, 0.0], atol=1e-15)
+    assert_allclose(sigma1_fit, 1.0, rtol=1e-14)
+    assert sigma2_fit == 0.0
+    assert np.isfinite(alpha_fit)
+    assert_allclose(np.sin(2 * alpha_fit), np.sin(2 * 0.93), atol=1e-14)
+
+    # same degeneracy for collinear data aligned with a coordinate axis
+    z = np.linspace(-3.0, 3.0, 101)
+    _, s1, s2, _ = fit_bivariate_normal(z, np.zeros_like(z))
+    assert s2 == 0.0 and s1 > 0
+    _, s1, s2, _ = fit_bivariate_normal(np.zeros_like(z), z)
+    assert s2 == 0.0 and s1 > 0
+
+
+def test_fit_bivariate_normal_robust_numerics():
+    # the robust rank-based statistics keep their meaning; here we only check
+    # that the stable eigendecomposition reproduces the fitted covariance and
+    # stays self-consistent where the old trace-minus-discriminant formula
+    # underflows the minor axis
+    rng = np.random.default_rng(3)
+    N = 100000
+    alpha = 0.7
+    t = rng.normal(size=N)
+    u = rng.normal(size=N) / 1e5
+    x = np.cos(alpha) * t - np.sin(alpha) * u
+    y = np.sin(alpha) * t + np.cos(alpha) * u
+
+    mu, s1, s2, ang = fit_bivariate_normal(x, y, robust=True)
+    assert np.isfinite([s1, s2, ang]).all()
+    assert s1 >= s2 >= 0.0
+
+    # fitted axes and angle must rebuild the rank-based covariance matrix
+    from astroML.stats import median_sigmaG
+    med_x, sGx = median_sigmaG(x)
+    med_y, sGy = median_sigmaG(y)
+    sx, sy = 2 * sGx, 2 * sGy
+    uv = np.vstack([(x / sx + y / sy) / np.sqrt(2),
+                    (x / sx - y / sy) / np.sqrt(2)])
+    sGu = median_sigmaG(uv[0])[1]
+    sGv = median_sigmaG(uv[1])[1]
+    r_xy = (sGu ** 2 - sGv ** 2) / (sGu ** 2 + sGv ** 2)
+    sxy = r_xy * sGx * sGy
+    C = np.array([[sGx ** 2, sxy], [sxy, sGy ** 2]])
+
+    c, s = np.cos(ang), np.sin(ang)
+    R = np.array([[c, -s], [s, c]])
+    C_rebuilt = R @ np.diag([s1 ** 2, s2 ** 2]) @ R.T
+    assert_allclose(C_rebuilt, C, rtol=1e-10, atol=1e-12)
+
+    # truly collinear robust data degenerate cleanly as well
+    z = rng.normal(size=N)
+    _, s1c, s2c, angc = fit_bivariate_normal(z, z, robust=True)
+    assert s2c == 0.0 and np.isfinite(angc) and s1c > 0
+
+
+def test_eigh2x2_stable_matches_numpy():
+    from astroML.stats._point_statistics import _eigh2x2
+    rng = np.random.default_rng(4)
+    for _ in range(50):
+        A = rng.normal(size=(2, 2))
+        C = A @ A.T
+        w = np.linalg.eigvalsh(C)
+        l1, l2, alpha = _eigh2x2(C)
+        assert_allclose(l1, w[1], rtol=1e-12)
+        assert_allclose(l2, w[0], rtol=1e-12, atol=1e-15)
+        # eigenvector at angle alpha must belong to the largest eigenvalue
+        v = np.array([np.cos(alpha), np.sin(alpha)])
+        assert_allclose(C @ v, l1 * v, rtol=1e-10, atol=1e-12)
+
+    # negative roundoff in a rank-one matrix must be clamped, not NaN
+    C_rankone = np.array([[1.0, 1.0], [1.0, 1.0]])
+    l1, l2, _ = _eigh2x2(C_rankone)
+    assert_allclose(l1, 2.0)
+    assert l2 == 0.0
+
+
 # ------------------------------------------------------
 #  Check truncated exponential and linear functions
 def test_trunc_exp():

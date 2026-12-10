@@ -1,5 +1,4 @@
 import numpy as np
-from scipy import stats
 
 # from scipy.special import erfinv
 # sigmaG_factor = 1. / (2 * np.sqrt(2) * erfinv(0.5))
@@ -189,6 +188,63 @@ def sigmaG(a, axis=None, overwrite_input=False, keepdims=False):
     return sigmaG
 
 
+def _eigh2x2(C):
+    """Stable eigenvalues and principal-axis angle of a symmetric 2x2 matrix
+
+    Parameters
+    ----------
+    C : array_like, shape (2, 2)
+        A symmetric matrix (for the uses below, a covariance matrix).
+
+    Returns
+    -------
+    lambda1, lambda2 : float
+        The largest and smallest eigenvalues.  A negative value that only
+        arises from floating-point roundoff is clamped to zero, so collinear
+        samples are allowed to yield a degenerate (zero-width) second axis.
+    alpha : float
+        Rotation angle in radians of the eigenvector belonging to
+        ``lambda1``, folded into the range ``(-pi / 2, pi / 2]``.
+
+    Notes
+    -----
+    The textbook formula ``lambda_minus = (trace - discriminant) / 2``
+    subtracts two nearly equal numbers for strongly elongated matrices and
+    loses the small eigenvalue completely (down to a zero minor axis even
+    when the data still carries transverse structure).  The small eigenvalue
+    is instead computed as ``det(C) / lambda_plus``, which avoids the
+    cancellation: for a 2x2 matrix ``lambda1 * lambda2 == det(C)``.
+    """
+    C = np.asarray(C, dtype=float)
+    a = C[0, 0]
+    b = C[0, 1]
+    d = C[1, 1]
+
+    # hypot evaluates sqrt(delta**2 + (2b)**2) without overflow
+    discriminant = np.hypot(a - d, 2.0 * b)
+    lambda1 = 0.5 * (a + d + discriminant)
+
+    # The small eigenvalue follows from lambda1 * lambda2 == det(C).
+    # The determinant itself is only known to within a few eps times the
+    # scale of its products; values inside that band are roundoff noise of
+    # an exactly singular matrix, so an exactly collinear sample stays
+    # degenerate (zero minor axis) instead of carrying a spurious width.
+    # A genuinely smaller-but-representable eigenvalue sits well above this
+    # band and is left untouched.
+    det_noise = 4.0 * np.finfo(float).eps * (abs(a * d) + b * b)
+    if lambda1 > 0.0:
+        lambda2 = (a * d - b * b) / lambda1
+        if lambda2 <= det_noise / lambda1:
+            lambda2 = 0.0
+    else:
+        lambda2 = 0.0
+
+    # angle of the principal axis: half the angle of (2*sigma_xy, delta)
+    alpha = 0.5 * np.arctan2(2.0 * b, a - d)
+
+    return lambda1, lambda2, alpha
+
+
 def fit_bivariate_normal(x, y, robust=False):
     """Fit bivariate normal parameters to a 2D distribution of points
 
@@ -209,9 +265,23 @@ def fit_bivariate_normal(x, y, robust=False):
         The best-fit gaussian widths in the uncorrelated frame
     alpha : float
         The rotation angle in radians of the uncorrelated frame
+
+    Notes
+    -----
+    The non-robust estimate is computed from a singular value decomposition
+    of the centered data rather than from the Pearson correlation coefficient.
+    Reconstructing the covariance through the correlation loses the transverse
+    structure of strongly elongated point clouds: once the correlation rounds
+    to +/-1 the minor axis collapses to zero, and the result depends on the
+    orientation of the coordinate axes.  The SVD keeps the small singular
+    value with full relative precision and is rotationally invariant.
+
+    The robust estimate keeps the rank-based statistics of Shevlyakov &
+    Smirnov (2011); only the final eigenvalue extraction is performed with a
+    numerically stable 2x2 eigendecomposition (see :func:`_eigh2x2`).
     """
-    x = np.asarray(x)
-    y = np.asarray(y)
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
 
     assert x.shape == y.shape
 
@@ -236,25 +306,31 @@ def fit_bivariate_normal(x, y, robust=False):
         # rename estimators
         mu_x, mu_y = med_x, med_y
         sigma_x, sigma_y = sigmaG_x, sigmaG_y
+
+        sigma_xy = r_xy * sigma_x * sigma_y
+        C = np.array([[sigma_x ** 2, sigma_xy],
+                      [sigma_xy, sigma_y ** 2]])
+        lambda1, lambda2, alpha = _eigh2x2(C)
+        sigma1 = np.sqrt(lambda1)
+        sigma2 = np.sqrt(lambda2)
     else:
         mu_x = np.mean(x)
-        sigma_x = np.std(x)
-
         mu_y = np.mean(y)
-        sigma_y = np.std(y)
 
-        r_xy = stats.pearsonr(x, y)[0]
+        # SVD of the centered data: sigma_i = singular_value / sqrt(N),
+        # matching the population standard deviation (ddof=0) used before.
+        X = np.column_stack([x - mu_x, y - mu_y])
+        _, singular_values, vt = np.linalg.svd(X, full_matrices=False)
+        n = X.shape[0]
+        sigma1, sigma2 = singular_values / np.sqrt(n)
 
-    # We need to use the full (-180, 180) version of arctan: this is
-    # np.arctan2(x, y) = np.arctan(x / y), modulo 180 degrees
-    sigma_xy = r_xy * sigma_x * sigma_y
-    alpha = 0.5 * np.arctan2(2 * sigma_xy, sigma_x ** 2 - sigma_y ** 2)
-
-    sigma1 = np.sqrt((0.5 * (sigma_x ** 2 + sigma_y ** 2)
-                      + np.sqrt(0.25 * (sigma_x ** 2 - sigma_y ** 2) ** 2
-                                + sigma_xy ** 2)))
-    sigma2 = np.sqrt((0.5 * (sigma_x ** 2 + sigma_y ** 2)
-                      - np.sqrt(0.25 * (sigma_x ** 2 - sigma_y ** 2) ** 2
-                                + sigma_xy ** 2)))
+        # the first right singular vector spans the principal axis
+        alpha = np.arctan2(vt[0, 1], vt[0, 0])
+        # fold into (-pi / 2, pi / 2], matching the arctan2 convention used
+        # by the covariance-based expression; the axis sign is arbitrary
+        if alpha > np.pi / 2:
+            alpha -= np.pi
+        elif alpha <= -np.pi / 2:
+            alpha += np.pi
 
     return [mu_x, mu_y], sigma1, sigma2, alpha

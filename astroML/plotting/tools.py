@@ -148,18 +148,15 @@ def draw_ellipse(mu, C, scales=[1, 2, 3], ax=None, **kwargs):
     if ax is None:
         ax = plt.gca()
 
-    # find principal components and rotation angle of ellipse
-    sigma_x2 = C[0, 0]
-    sigma_y2 = C[1, 1]
-    sigma_xy = C[0, 1]
+    # stable principal components and rotation angle of the covariance
+    # matrix: see astroML.stats._point_statistics._eigh2x2 for details.
+    # Computing the small eigenvalue as trace - discriminant would cancel
+    # catastrophically for elongated ellipses and draw a zero-width axis.
+    from astroML.stats._point_statistics import _eigh2x2
 
-    alpha = 0.5 * np.arctan2(2 * sigma_xy,
-                             (sigma_x2 - sigma_y2))
-    tmp1 = 0.5 * (sigma_x2 + sigma_y2)
-    tmp2 = np.sqrt(0.25 * (sigma_x2 - sigma_y2) ** 2 + sigma_xy ** 2)
-
-    sigma1 = np.sqrt(tmp1 + tmp2)
-    sigma2 = np.sqrt(tmp1 - tmp2)
+    lambda1, lambda2, alpha = _eigh2x2(C)
+    sigma1 = np.sqrt(lambda1)
+    sigma2 = np.sqrt(lambda2)
 
     for scale in scales:
         ax.add_patch(Ellipse((mu[0], mu[1]),
