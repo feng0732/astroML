@@ -3,6 +3,15 @@
 
 - Minimum required scipy version is now 0.19. [#266]
 
+- Fix ``stats.random.linear`` so that slopes which would make the density
+  negative (``abs(c) * (b - a) ** 2 > 2``) are rejected: ``pdf``/``cdf``
+  return ``nan`` and ``rvs`` raises a ``ValueError``. The PDF, CDF and
+  random samples now describe the same normalized distribution (total mass
+  exact to floating point), samples stay within ``[a, b]``, and the
+  parameterization is expressed in dimensionless form so that changing the
+  units of ``x`` leaves the validity range and statistical meaning
+  unchanged while ``loc`` and ``scale`` continue to work.
+
 
 1.0.2 (2022-01-25)
 ==================

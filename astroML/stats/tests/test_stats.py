@@ -154,10 +154,9 @@ def test_trunc_exp():
 # Check the linear generator
 def test_linear_gen():
     x = np.linspace(-10, 10, 200)
-    c = -0.5
+    # width is 8.4, so the admissible slopes satisfy |c| <= 2 / 8.4^2
     xlim = [-2.4, 6.]
-    # replaced with from astroML.stats.random import linear
-    # linear = linear_gen(name="linear", shapes="a, b, c")
+    c = -0.028
     y = linear.pdf(x, xlim[0], xlim[1], c)
     zeros = np.zeros(len(y))
 
@@ -166,12 +165,123 @@ def test_linear_gen():
     assert_array_equal(y[x > xlim[1]], zeros[x > xlim[1]])
     inlims = (x < xlim[1]) & (x > xlim[0])
     d = 1. / (xlim[1] - xlim[0]) - 0.5 * c * (xlim[1] + xlim[0])
-    inlims = (x < xlim[1]) & (x > xlim[0])
 
     # Test that within defined limits, function is linear
-    assert_array_equal(y[inlims], c*x[inlims] + d)
+    assert_allclose(y[inlims], c*x[inlims] + d, atol=1e-14)
+
+    # Test that the density is non-negative on its whole support
+    assert np.all(y >= 0)
 
     # Test that the PDF integrates to about 1
     dx = x[1] - x[0]
     integral = np.sum(y * dx)
     assert np.round(integral, 1) == 1
+
+
+@pytest.mark.parametrize("a, b, c",
+                         [(0.0, 1.0, 0.5), (0.0, 1.0, -0.5),
+                          (-2.4, 6.0, 0.028), (-2.4, 6.0, -0.028),
+                          (2.0, 5.0, 0.0), (-3.0, -1.0, -0.4),
+                          (10.0, 20.0, 0.008), (-10.0, -2.0, -0.02),
+                          # boundary slopes: triangular densities touching zero
+                          (0.0, 1.0, 2.0), (0.0, 1.0, -2.0),
+                          # near-uniform limit
+                          (0.0, 1.0, 1e-13), (0.0, 1.0, -1e-13)])
+def test_linear_normalization_and_consistency(a, b, c):
+    # The pdf, cdf and samples describe one and the same normalized
+    # distribution, with total mass well below a part per billion error.
+    dist = linear(a, b, c)
+
+    x = np.linspace(a, b, 200001)
+    pdf = dist.pdf(x)
+    assert np.all(pdf >= 0)
+    total_mass = np.trapezoid(pdf, x)
+    assert abs(total_mass - 1.0) < 1e-9
+
+    # the CDF runs from 0 to 1 and is the integral of the PDF
+    cdf = dist.cdf(x)
+    assert cdf[0] == 0
+    assert cdf[-1] == 1
+    assert np.all(np.diff(cdf) >= 0)
+    assert_allclose(cdf, np.concatenate([[0.0],
+                                         np.cumsum(0.5 * (pdf[1:] + pdf[:-1])
+                                                   * np.diff(x))]),
+                    atol=1e-10)
+
+    # cdf and ppf are exact inverses of each other
+    q = np.linspace(0.0, 1.0, 1001)
+    assert_allclose(dist.cdf(dist.ppf(q)), q, atol=1e-10)
+    assert_allclose(dist.ppf(dist.cdf(x)), x, atol=1e-10)
+
+    # samples stay inside the support and follow the same distribution
+    samples = linear.rvs(a, b, c, size=50000, random_state=42)
+    assert samples.min() >= a
+    assert samples.max() <= b
+    hist, edges = np.histogram(samples, bins=50, range=(a, b),
+                               density=True)
+    centers = 0.5 * (edges[1:] + edges[:-1])
+    assert_allclose(hist, dist.pdf(centers), atol=0.15)
+
+
+@pytest.mark.parametrize("a, b, c",
+                         [(0.0, 1.0, 3.0), (0.0, 1.0, -3.0),
+                          (1.0, 1.0, 0.5), (2.0, 1.0, 0.0),
+                          (np.inf, 1.0, 0.0), (-np.inf, 1.0, 0.0),
+                          (0.0, 1.0, np.inf)])
+def test_linear_invalid_parameters(a, b, c):
+    # Parameters that cannot define a probability distribution give an
+    # explicit invalid result instead of silently producing negative
+    # probabilities.
+    with np.errstate(all="ignore"):
+        assert np.all(np.isnan(linear.pdf(0.5 * (a + b) if np.isfinite(a)
+                                          else 0.5, a, b, c)))
+        assert np.all(np.isnan(linear.cdf(0.5 * (a + b) if np.isfinite(a)
+                                          else 0.5, a, b, c)))
+    with pytest.raises(ValueError):
+        linear.rvs(a, b, c, size=10)
+
+
+def test_linear_unit_invariance():
+    # Changing the units of the independent variable only rescales the
+    # support: the same physical distribution expressed with loc/scale must
+    # keep identical pdf, cdf, ppf and samples, and the admissible range of
+    # the dimensionless slope c * (b - a)^2 is unchanged.
+    a, b, c = 0.0, 1.0, 0.5
+    base = linear(a, b, c)
+
+    for loc, scale in [(7.0, 3.0), (-2.0, 0.5), (1000.0, 100.0)]:
+        scaled = linear(a, b, c, loc=loc, scale=scale)
+        assert_allclose(scaled.support(), (loc, loc + scale))
+
+        x = np.linspace(loc, loc + scale, 11)
+        z = (x - loc) / scale
+        assert_allclose(scaled.pdf(x), base.pdf(z) / scale)
+        assert_allclose(scaled.cdf(x), base.cdf(z))
+
+        q = np.linspace(0.0, 1.0, 21)
+        assert_allclose(scaled.ppf(q), loc + scale * base.ppf(q))
+
+        samples = scaled.rvs(size=20000, random_state=0)
+        assert samples.min() >= loc
+        assert samples.max() <= loc + scale
+        assert_allclose(samples.mean(),
+                        loc + scale * base.expect(), rtol=2e-3)
+
+    # The same distribution written directly in physical units, with the
+    # physical slope c / scale^2, is identical to the loc/scale form.
+    scale = 4.0
+    physical = linear(0.0, scale, c / scale ** 2)
+    via_scale = linear(0.0, 1.0, c, scale=scale)
+    x = np.linspace(0.0, scale, 11)
+    assert_allclose(physical.pdf(x), via_scale.pdf(x))
+    assert_allclose(physical.cdf(x), via_scale.cdf(x))
+    assert_allclose(physical.rvs(size=10, random_state=1),
+                    via_scale.rvs(size=10, random_state=1))
+
+
+def test_linear_loc_scale_still_supported():
+    # Existing loc/scale usage keeps working on top of the fixed shapes.
+    dist = linear(0.0, 1.0, 0.5, loc=2.0, scale=5.0)
+    assert_allclose(dist.support(), (2.0, 7.0))
+    samples = dist.rvs(size=100, random_state=2)
+    assert np.all((samples >= 2.0) & (samples <= 7.0))
